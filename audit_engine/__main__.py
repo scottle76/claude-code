@@ -83,23 +83,27 @@ def cmd_backtest(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
+    # Shared flags available in any position
+    parent = argparse.ArgumentParser(add_help=False)
+    parent.add_argument("-v", "--verbose", action="store_true", help="Enable debug logging")
+    parent.add_argument("--kalshi-key", default="", help="Kalshi API key")
+
     parser = argparse.ArgumentParser(
         prog="audit_engine",
         description="Universal Multi-Sport Audit Engine (Protocol v10.0)",
+        parents=[parent],
     )
-    parser.add_argument("-v", "--verbose", action="store_true", help="Enable debug logging")
-    parser.add_argument("--kalshi-key", default="", help="Kalshi API key")
 
     sub = parser.add_subparsers(dest="command")
 
     # Run command
-    run_parser = sub.add_parser("run", help="Start the real-time polling loop")
+    run_parser = sub.add_parser("run", help="Start the real-time polling loop", parents=[parent])
     run_parser.add_argument("--cycles", type=int, default=0, help="Max polling cycles (0=infinite)")
     run_parser.add_argument("--interval", type=float, default=60.0, help="Poll interval in seconds")
     run_parser.add_argument("--no-books", action="store_true", help="Skip CLOB order book fetches")
 
     # Backtest command
-    bt_parser = sub.add_parser("backtest", help="Run backtest against historical outcomes")
+    bt_parser = sub.add_parser("backtest", help="Run backtest against historical outcomes", parents=[parent])
     bt_parser.add_argument("--outcomes", required=True, help="Path to outcomes file (.json or .csv)")
 
     args = parser.parse_args()
