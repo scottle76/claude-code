@@ -1,0 +1,162 @@
+# NBA Betting Algorithm
+## Instructions
+- Keep this file updated when major changes are made (version bumps, new files, architecture changes)
+- When context window compression occurs, proactively save important session context here
+## Current Version
+- **Version 14** (`trained_params_v14.json`)
+- All code references use v14 naming
+## Key Files — NBA
+- `main.py` — main entry point, generates daily picks
+- `analyzer.py` — team profile building, game projections, scoring
+- `train.py` — differential evolution optimizer for model params (V17: uses walk-forward profiles)
+- `walkforward_backtest.py` — walk-forward backtesting; also provides shared profile/projection code for `train.py`
+- `data_fetcher.py` — ESPN/NBA API data fetching
+- `nightly_pipeline.py` — orchestrator: fetch results, update priors, detect drift, retrain
+- `bayesian_updater.py` — Bayesian Normal-Normal team strength tracker
+- `drift_detector.py` — rolling accuracy/calibration/margin drift detection
+- `live_monitor.py` — live game monitoring
+## Key Files — College Basketball (CBB)
+- `train_cbb.py` — CBB model training
+- `walkforward_cbb.py` — CBB walk-forward backtesting
+- `lgbm_cbb_test.py` — LightGBM CBB testing
+- `test_cbb_parsing.py` — CBB data parsing tests
+## Architecture
+- NBA params: `trained_params_v14.json`
+- CBB params: `trained_params_cbb.json`
+- NBA game data: `season_2025_26_games.json`
+- CBB training data: `cbb_training_games.json`
+- CBB data cache: `cbb_data_cache.json`
+- CBB calibration: `calibration_cbb.json`
+- NBA calibration: `calibration_nba.json`
+- Bayesian priors: `bayesian_state.json`
+- Picks history: `picks_log.json`
+## Architecture Notes
+- **train.py imports from walkforward_backtest.py**: `WalkForwardProfileBuilder`, `compute_power`, `project_game`, `is_division_game`, `get_rest_differential`, `precompute_training_data`, `compute_training_loss`, `DIVISION_MAP`, `VENUE_HCA_PRIOR`, `get_timezone_travel_penalty`, `get_altitude_penalty`
+- Both train.py and walkforward_backtest.py use identical projection logic (venue HCA, rest differential, fatigue, division compression, soft-cap, travel fatigue, altitude penalty, road trip penalty, H2H adjustment)
+- Both use identical parameter bounds and loss function: `logloss + 0.5*brier + 0.05*margin_rmse`
+- train.py still loads API profiles for production use (apply_params) but optimizes against walk-forward causal profiles
+- **Moneyline picks select the side with the highest model probability** (not largest edge vs market)
+- **Power rating home_away feature** uses raw home/road win% (reverted from differential — original signal was intentional, not double-counting)
+- **Volatile teams** are computed dynamically from game log standard deviations (not a static set)
+- **Calibration staleness** is checked at startup; warns if calibration file is >14 days old
+## Changelog
+### V19.1 — 2026-03-11
+- **Retrained model with V19.0 changes (trainable travel/altitude, H2H cap, reverted home_away)**
+  - 852 walk-forward causal games, 15 parameters, differential evolution + L-BFGS-B polish (360s)
+  - Accuracy: 61.9% → 63.3% (+1.4%), Log-loss: 0.6606 → 0.6314, Margin RMSE: 15.1 → 14.7
+  - CV accuracy: 61.7% → 62.4% (+0.6%)
+  - Key param shifts: w_season_net=0.56 (dominant), w_sos=0.23 (up), logistic_scale=9.84 (up from 6.8)
+  - altitude_scale=0.0 (zeroed out — not helpful), travel_scale=0.21 (heavily reduced)
+  - hca=1.06 (down from 2.5), eff_recent_blend=0.95 (nearly all efficiency)
+  - Parameters saved to `trained_params_v14.json` and applied to `analyzer.py`
+### V19.0 — 2026-03-10
+- **Revert Fix #3: Restore raw home_win_pct in power rating**
+  - `compute_power_rating()` (analyzer.py) and `compute_power()` (walkforward_backtest.py) reverted from home-road differential to raw `home_win_pct`/`road_win_pct`
+  - The "double counting" was likely intentional signal — HCA in project_game() is only ~0.9 pts and doesn't overlap meaningfully with the 31%-weighted feature
+- **Cap H2H adjustment at ±2.0 pts**
+  - Previous range was ±4.5 pts, too aggressive for 2-3 game samples
+  - Updated in both `analyzer.py` and `walkforward_backtest.py`
+- **Trainable travel/altitude parameters**
+  - Travel fatigue and altitude penalty are now scaled by trainable `travel_scale` and `altitude_scale` parameters (bounds 0.0–4.0)
+  - `get_timezone_travel_signal()` and `get_altitude_signal()` return raw [0,1] signals; scaling applied at loss/projection time
+  - Added 2 new params to `PARAM_BOUNDS`/`PARAM_NAMES` in both `train.py` (17 params total) and `walkforward_backtest.py` (19 params total)
+  - `compute_training_loss()`, `project_game()`, and `precompute_training_data()` updated to use raw signals × trainable scale
+  - `main.py` loads trained scales from `trained_params_v14.json` (falls back to 1.5 if not yet trained)
+  - Backward-compat wrappers (`get_timezone_travel_penalty`, `get_altitude_penalty`) preserved for analyzer.py production use
+- Retrain needed to optimize travel_scale and altitude_scale (optimizer can zero them out if unhelpful)
+### V18.0 — 2026-03-10
+- **Fix #1: Production-backtest projection mismatch**
+  - Added travel fatigue (timezone, altitude) and road trip penalty to `walkforward_backtest.py`
+  - Added H2H season series tracking to `WalkForwardProfileBuilder`
+  - `project_game()` in backtest now accepts and applies travel_adj, altitude_adj, road_trip_adj, h2h_adj
+  - `precompute_training_data()` and `compute_training_loss()` updated to pass/use these adjustments
+  - Production and backtest now use the same margin adjustments — calibration data matches production model
+- **Fix #2: Moneyline pick selection logic**
+  - `score_moneyline_confidence()` now picks the side with the highest MODEL probability, not the largest edge vs market
+  - Previous logic picked contrarian value bets (high edge, low win prob) which conflicts with "picks that will hit" goal
+- **Fix #3: Double-counted HCA**
+  - `compute_power()` and `compute_power_rating()` now use `home_win_pct - road_win_pct` differential instead of raw `home_win_pct`
+  - This isolates team-specific home/road performance from the general HCA effect
+  - Explicit HCA in `project_game()` is now the sole source of home court advantage
+- **Fix #4: Stale hardcoded injury impacts**
+  - Hardcoded `STAR_PLAYER_IMPACT` values now discounted by 20% when used as fallback
+  - Dynamic ESPN on/off impacts remain preferred (no discount)
+- **Fix #5: Stress test proportional to game volatility**
+  - Stress shift now uses `0.6 * game_std * min(volatility_ratio, 1.5)` instead of `1.3 * (pick_std / 12) * 5.0`
+  - Previous formula was disconnected from actual game volatility (game_std ranges 13-18 but shift was fixed ~6.5)
+  - Updated in both `analyzer.py` and `walkforward_backtest.py`
+- **Fix #6: Dynamic volatile teams**
+  - Replaced static `VOLATILE_TEAMS_DEFAULT` with `compute_volatile_teams(game_logs)` function
+  - Teams with margin std >= 12.0 in last 15 games are flagged volatile
+  - `check_lock_eligibility()` accepts `volatile_teams` parameter; `main.py` computes and passes it
+- **Fix #7: Calibration staleness detection**
+  - Added `check_calibration_staleness(league, max_age_days=14)` to `analyzer.py`
+  - `main.py` checks at startup and warns if calibration file is missing or >14 days old
+- Retrain needed to see effect of all changes on walk-forward accuracy
+### V17.0 — 2026-03-10
+- **Major fix: Eliminated profile data leak in `train.py` CV**
+  - Previously, `train.py` built profiles ONCE from live API data and used them for ALL games — leaking full-season stats into early-game predictions
+  - Now uses `WalkForwardProfileBuilder` from `walkforward_backtest.py` — each game's profile only uses data available before that game
+  - CV accuracy now reflects true out-of-sample performance (no inflation)
+- **Unified projection logic between `train.py` and `walkforward_backtest.py`**
+  - `train.py` now imports and uses shared code from `walkforward_backtest.py`: `project_game()`, `compute_power()`, `precompute_training_data()`, `compute_training_loss()`
+  - Both files now include: venue-specific HCA multiplier, log-scaled rest differential, fatigue penalty, division game compression (-8%), margin soft-cap (±15 @ 0.7), early-season regression to prior
+  - Previously, `train.py`'s `project_game_parameterized()` was missing all of these features
+- **Aligned parameter bounds** between `train.py` and `walkforward_backtest.py`:
+  - `w_season_net`: (0.10,0.50) → (0.05,0.50)
+  - `w_home_away`: (0.02,0.30) → (0.02,0.25)
+  - `w_sos`: (0.05,0.30) → (0.02,0.20)
+- **Aligned loss function**: `logloss + 0.5*brier + 0.05*margin_rmse` (was `0.01*margin + 0.005*total`)
+- **Increased walk-forward default warmup**: 100 → 200 games (covers ~5 weeks instead of ~3)
+- Walk-forward results (warmup=200, --fast): 64.3% accuracy, 0.2299 Brier, 79.7% lock accuracy (63-16), +52.0% lock ROI
+- Previous walk-forward results (warmup=100): 65.2% accuracy, 0.2207 Brier, 82.5% lock accuracy
+- Overall accuracy slightly lower with warmup=200 (fewer Nov eval games where model was strongest) but Feb improved 71.1% → 71.7%
+- Retrain needed to see effect on CV accuracy gap
+### V14.4 — 2026-03-10
+- **Bug fix: Elo data leak in both `train_cbb.py` and `train.py`**
+  - Both trainers called `EloTracker.from_games(all_games)` which processes ALL games, then used each team's FINAL Elo for every game — leaking future results into past games
+  - CBB: Added `compute_pregame_elo()` function that walks games chronologically, records pre-game Elo BEFORE each game, then updates. Returns dict keyed by `(date, home, away)`
+  - CBB: `build_profiles_for_game()` now accepts `pregame_elo` dict instead of `elo_tracker`
+  - NBA: `compute_loss()` now accepts `pregame_elo` dict and overrides profile Elo per-game with causal pre-game values
+  - NBA: `run()` builds pre-game Elo incrementally, still sets final Elo on profiles for production use
+  - This explains why CBB w_elo hit 0.50 upper bound — optimizer was exploiting the leaked feature
+  - Previous CBB Brier of 0.1361 was artificially low due to this leak
+  - Retrain pending...
+### V14.3 — 2026-03-10
+- Added Polymarket market consensus as a probability-level blending feature
+  - `MARKET_BLEND_WEIGHT = 0.15` constant in `analyzer.py` (85% model + 15% market)
+  - `project_game()` now accepts `market_home_prob` parameter
+  - When Polymarket moneyline data is available, final win probability is blended
+  - Back-derives margin from blended probability to keep margin/prob/scores consistent
+  - Gracefully skips blending when market data is unavailable (training, backtest)
+  - `main.py` extracts home team moneyline prob from Polymarket and passes to `project_game()`
+  - Display line shows market consensus when active
+- Not a trained parameter (no historical Polymarket data for backtest) — fixed constant
+- **Bug fixes:**
+  - Fixed SOS feature mismatch: `train.py` used `(w_pct - 0.5) * 1.5` (team's own win%) instead of `opp_net_rtg / 10.0` (actual opponent strength) — now matches `analyzer.py` and `walkforward_backtest.py`
+  - Fixed `params_vector_to_dict` in `train.py`: normalized 8 weights instead of 9 (w_elo was excluded from normalization)
+  - Fixed temporal CV in both `train.py` and `train_cbb.py`: was using k-fold (training on future data), now trains only on games before validation window
+  - Fixed missing `"elo"` key in both `WEIGHTS` and `CBB_WEIGHTS` dicts in `analyzer.py` (would crash `compute_power_rating` with KeyError)
+  - Fixed `CBB_WEIGHTS` being copy-pasted NBA weights — now uses values consistent with trained CBB params (consistency=0.30, home_away=0.05, etc.)
+- **Retrain results (post-fix):**
+  - NBA: 69.6% accuracy (was 70.1%), Brier 0.2033, margin RMSE 13.9, CV avg 68.4% (vs 66.5% baseline), logistic_scale=7.92, w_elo=0.0526
+  - CBB: 79.5% accuracy, Brier 0.1361, margin RMSE 15.0, CV avg 76.3% (vs 76.6% baseline), logistic_scale=5.45, w_elo=0.50 (hit upper bound)
+  - NBA slight accuracy drop (70.1→69.6%) expected — old params were trained with future data leak and wrong SOS feature
+  - CBB w_elo=0.50 hitting bound suggests Elo is extremely predictive for college basketball
+  - Updated `WEIGHTS` and `CBB_WEIGHTS` in `analyzer.py` to match new trained values
+### V14 — 2026-03-09
+- Renamed all references from v11 to v14
+- Added Brier score (0.5 weight) to training loss in `train.py`, `train_cbb.py`, and `walkforward_backtest.py`
+- Walk-forward Brier calculation now uses calibrated probabilities instead of raw
+- Widened logistic_scale bounds from (9.5, 15.0) to (6.0, 15.0) in `walkforward_backtest.py`
+- Unified CBB version naming to match NBA (CBB-V14.0)
+- Pre-change walk-forward results: 65.2% accuracy, +24.4% ROI, 0.2207 Brier, 82.5% lock accuracy
+- Added Elo rating system (`EloTracker` class in `analyzer.py`) for both NBA and CBB
+  - NBA: 9th feature in power rating (K=28, HCA=60, margin-of-victory multiplier)
+  - CBB: 5th power weight in `_cbb_compute_power()` in `train_cbb.py`
+  - Integrated into `main.py` for both NBA and CBB production picks
+  - train.py now has 15 params (was 14): added `w_elo` with bounds (0.05, 0.50)
+  - train_cbb.py now has 11 params (was 10): added `w_elo` with bounds (0.05, 0.50)
+- CBB retrain results: accuracy 79.1%→79.5%, Brier 0.1394, logistic_scale dropped to 5.47
+- NBA retrain results: accuracy 66.8%→70.1%, Brier 0.2035, CV accuracy 69.3%, logistic_scale=7.95
+- CBB walk-forward results: 69.4% accuracy, +32.4% ROI, 0.1979 Brier, 90.2% lock accuracy (543-59), +71.8% lock ROI
